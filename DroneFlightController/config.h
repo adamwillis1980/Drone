@@ -20,9 +20,14 @@
 #define PIN_LED_STATUS   6    // Flight-mode status LED (new)
 #define PIN_LIDAR_XSHUT  20   // VL53L1X XSHUT — pull LOW to reset, HIGH to run
 
-// GPS UART — use Serial2 (pins 8 RX, 7 TX on Teensy 4.0)
+// GPS UART — Serial2 on Teensy 4.0
+//   Pin 7 = Serial2 RX  → connect to GPS module TX pin
+//   Pin 8 = Serial2 TX  → connect to GPS module RX pin
+// NEO-M8N ships at 9600 baud by default.  To use 115200 (recommended for 10 Hz
+// NMEA output) you must first send the UBX-CFG-PRT configuration command to the
+// module once at 9600, then change this define and re-flash.
 #define GPS_SERIAL       Serial2
-#define GPS_BAUD         9600
+#define GPS_BAUD         9600    // change to 115200 after configuring the module
 
 // -----------------------------------------------------------------------------
 // Hardware — I2C Addresses
