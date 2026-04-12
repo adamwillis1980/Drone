@@ -13,12 +13,13 @@
 //   - PulsePosition  (Teensy, bundled)
 //   - Wire           (built-in)
 //   - TinyGPSPlus    (Arduino Library Manager)
+//   - VL53L1X        by Pololu (Arduino Library Manager)
 //
 // Additional hardware over base Carbon Aeronautics build:
-//   - MS5611 barometer    (I2C 0x77)
-//   - u-blox NEO-M8N GPS  (Serial2 — pins 7 TX, 8 RX)
-//   - QMC5883L compass    (I2C 0x0D)
-//   - HC-SR04 sonar       (pins 22, 23) [optional]
+//   - MS5611 barometer      (I2C 0x77)
+//   - u-blox NEO-M8N GPS    (Serial2 — pins 7 TX, 8 RX)
+//   - QMC5883L compass      (I2C 0x0D)
+//   - VL53L1X laser ranger  (I2C 0x29, XSHUT pin 20)
 // =============================================================================
 
 #include <Wire.h>
@@ -46,7 +47,10 @@ float BaroP0        = 0;
 float MagX = 0, MagY = 0, MagZ = 0;
 float MagOffsetX = 0, MagOffsetY = 0, MagOffsetZ = 0;
 float AngleRoll = 0, AnglePitch = 0;
-float SonarAltitude = -1.0f;
+
+// VL53L1X laser rangefinder
+uint16_t LidarRangeMM = 0;
+uint8_t  LidarStatus  = 255;   // 255 = not yet initialised
 
 // --- Altitude ---
 float AltitudeEstimate  = 0;
@@ -175,10 +179,6 @@ void setup() {
     pinMode(PIN_LED_BATTERY, OUTPUT);
     pinMode(PIN_LED_STATUS,  OUTPUT);
 
-    // Sonar (optional)
-    pinMode(PIN_SONAR_TRIG, OUTPUT);
-    pinMode(PIN_SONAR_ECHO, INPUT);
-
     // RC receiver
     ReceiverInput.begin(PIN_RECEIVER);
 
@@ -186,6 +186,7 @@ void setup() {
     mpu6050_init();
     ms5611_init();
     qmc5883l_init();
+    lidar_init();   // VL53L1X — must come after Wire.begin()
     gps_init();
     flightmode_init();
 
@@ -250,14 +251,19 @@ void loop() {
     if (!HomeSet) gps_try_save_home();
 
     // =========================================================================
-    // 5. Altitude complementary filter (every loop, 250 Hz)
+    // 5. Read LiDAR (non-blocking poll — every loop, 250 Hz)
+    // =========================================================================
+    lidar_update();   // updates LidarRangeMM / LidarStatus when data ready
+
+    // =========================================================================
+    // 6a. Altitude complementary filter — baro + accel + LiDAR fusion (250 Hz)
     // =========================================================================
     float accelZ_w = accelZ_world_from_imu(AnglePitch, AngleRoll, AccZ);
     float baro_src = (BaroP0 > 1.0f) ? BaroAltitude : 0.0f;
-    altitude_complementary_filter(baro_src, accelZ_w);
+    altitude_complementary_filter(baro_src, accelZ_w, LidarRangeMM, LidarStatus);
 
     // =========================================================================
-    // 6. RC receiver update
+    // 6b. RC receiver update
     // =========================================================================
     read_receiver();
 

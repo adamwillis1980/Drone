@@ -23,19 +23,60 @@ static float alt_prev = 0.0f;
 // ---------------------------------------------------------------------------
 // altitude_complementary_filter
 //
+// Three-source altitude fusion: barometer + accelerometer + VL53L1X LiDAR.
+//
 // Called every main loop iteration (250 Hz).
-// baro_alt      : barometric altitude (m)
+//
+// baro_alt      : barometric altitude (m, relative to launch)
 // accelZ_world  : world-frame vertical acceleration (m/s², positive = up)
+// lidar_mm      : VL53L1X range in millimetres (pass 0 if not available)
+// lidar_status  : VL53L1X range_status (0 = valid; 255 = sensor absent)
+//
+// Fusion strategy
+// ───────────────
+// Step 1 — complementary filter (baro + accel), running at 250 Hz.
+// Step 2 — blend the result with the LiDAR reading using a linear weight
+//          that increases from 0 to 1 as altitude drops from LIDAR_BLEND_CEIL
+//          to LIDAR_BLEND_FLOOR.  This means:
+//            • Above 3.5 m : 100% baro+accel (LiDAR at/near its range limit)
+//            • At 2.0 m    : ~43 % LiDAR, 57 % baro+accel
+//            • At 0.5 m    : ~86 % LiDAR, 14 % baro+accel  (precision landing)
+//            • At 0.0 m    : 100 % LiDAR  (ground contact detection)
 // ---------------------------------------------------------------------------
-inline void altitude_complementary_filter(float baro_alt, float accelZ_world) {
+inline void altitude_complementary_filter(float baro_alt, float accelZ_world,
+                                           uint16_t lidar_mm, uint8_t lidar_status)
+{
     const float dt = LOOP_PERIOD_US * 1e-6f;
 
+    // --- Step 1: complementary filter (baro + accel integral) ---
     float alt_prev_fused = AltitudeEstimate;
 
-    AltitudeEstimate = ALT_COMP_ALPHA * (AltitudeEstimate + accelZ_world * dt)
+    float baro_fused = ALT_COMP_ALPHA * (AltitudeEstimate + accelZ_world * dt)
                      + (1.0f - ALT_COMP_ALPHA) * baro_alt;
 
-    // Simple finite-difference velocity estimate, low-passed to reduce noise
+    // --- Step 2: LiDAR blend ---
+    bool lidar_valid = (lidar_status == 0)
+                    && (lidar_mm >= (uint16_t)LIDAR_VALID_MIN_MM)
+                    && (lidar_mm <= (uint16_t)LIDAR_VALID_MAX_MM);
+
+    if (lidar_valid) {
+        float lidar_alt = lidar_mm * 0.001f;   // mm → m
+
+        // Linear blend weight: 0 at LIDAR_BLEND_CEIL, 1 at LIDAR_BLEND_FLOOR
+        float span = LIDAR_BLEND_CEIL - LIDAR_BLEND_FLOOR;
+        float lidar_weight = (span > 0.0f)
+            ? (1.0f - (lidar_alt - LIDAR_BLEND_FLOOR) / span)
+            : 1.0f;
+        if (lidar_weight < 0.0f) lidar_weight = 0.0f;
+        if (lidar_weight > 1.0f) lidar_weight = 1.0f;
+
+        AltitudeEstimate = lidar_weight * lidar_alt
+                         + (1.0f - lidar_weight) * baro_fused;
+    } else {
+        AltitudeEstimate = baro_fused;
+    }
+
+    // --- Velocity estimate (low-pass filtered finite difference) ---
     float raw_vel = (AltitudeEstimate - alt_prev_fused) / dt;
     AltitudeVelocity = 0.9f * AltitudeVelocity + 0.1f * raw_vel;
 }

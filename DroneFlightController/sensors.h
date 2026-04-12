@@ -242,24 +242,89 @@ inline void compute_accel_angles() {
 }
 
 // =============================================================================
-// HC-SR04 Ultrasonic (optional)
+// VL53L1X Laser Rangefinder (Time-of-Flight)
+// Library: "VL53L1X" by Pololu  (Arduino Library Manager)
+//          https://github.com/pololu/vl53l1x-arduino
+//
+// Wiring:
+//   VCC  → 3.3 V (Teensy 4.0 is 3.3 V logic — do NOT use 5 V)
+//   GND  → GND
+//   SDA  → Pin 18 (I2C SDA, shared bus)
+//   SCL  → Pin 19 (I2C SCL, shared bus)
+//   XSHUT → PIN_LIDAR_XSHUT (pin 20) — drive HIGH to enable, LOW to reset
+//
+// The VL53L1X default I2C address is 0x29.  It shares the bus with
+// the MPU-6050 (0x68), MS5611 (0x77), and QMC5883L (0x0D) without conflict.
 // =============================================================================
-extern float SonarAltitude;     // metres, set to -1.0 if out of range
+#include <VL53L1X.h>
 
-inline void sonar_trigger() {
-    digitalWrite(PIN_SONAR_TRIG, LOW);
-    delayMicroseconds(2);
-    digitalWrite(PIN_SONAR_TRIG, HIGH);
-    delayMicroseconds(10);
-    digitalWrite(PIN_SONAR_TRIG, LOW);
+static VL53L1X lidar;
+
+// Published via extern to altitude.h
+extern uint16_t LidarRangeMM;   // latest range in millimetres
+extern uint8_t  LidarStatus;    // 0 = valid; see VL53L1X datasheet range_status
+
+// --------------------------------------------------------------------------
+// lidar_init — call once in setup() AFTER Wire.begin()
+// --------------------------------------------------------------------------
+inline void lidar_init() {
+    // Bring device out of standby
+    pinMode(PIN_LIDAR_XSHUT, OUTPUT);
+    digitalWrite(PIN_LIDAR_XSHUT, LOW);
+    delay(10);
+    digitalWrite(PIN_LIDAR_XSHUT, HIGH);
+    delay(10);
+
+    lidar.setTimeout(500);
+    if (!lidar.init()) {
+        // Sensor not found — flag and continue; altitude.h falls back to baro
+        LidarStatus = 255;
+        return;
+    }
+
+    // Long-range mode: effective range up to ~4 m (reduced accuracy vs. short)
+    lidar.setDistanceMode(VL53L1X::Long);
+    lidar.setMeasurementTimingBudget(LIDAR_TIMING_BUDGET);
+
+    // Start continuous measurements; inter-measurement period = timing budget
+    lidar.startContinuous(LIDAR_TIMING_BUDGET / 1000);  // argument is ms
+    LidarStatus = 0;
 }
 
-// Read sonar — BLOCKING for up to ~30 ms; only call when altitude < SONAR_MAX_ALT
-inline void sonar_read() {
-    long duration = pulseIn(PIN_SONAR_ECHO, HIGH, 25000);  // 25 ms timeout
-    if (duration == 0) {
-        SonarAltitude = -1.0f;
-    } else {
-        SonarAltitude = duration * 0.000170f;   // speed of sound / 2, in metres
+// --------------------------------------------------------------------------
+// lidar_update — call every main loop iteration (non-blocking poll)
+//
+// When a new measurement is ready, updates LidarRangeMM and LidarStatus.
+// Automatically switches to short-range mode below LIDAR_SHORT_RANGE_M for
+// improved precision during the landing phase.
+// --------------------------------------------------------------------------
+inline void lidar_update() {
+    if (LidarStatus == 255) return;   // sensor not initialised
+
+    if (!lidar.dataReady()) return;   // no new sample yet — come back next loop
+
+    lidar.read(false);   // false = do NOT block if not ready (already checked)
+
+    LidarRangeMM = lidar.ranging_data.range_mm;
+    LidarStatus  = lidar.ranging_data.range_status;
+
+    // Dynamic range-mode switching for better landing accuracy:
+    // Short-range mode (≤~1.3 m) gives ~±1 mm repeatability vs ±5 mm long-range
+    static bool shortRangeActive = false;
+    float altM = LidarRangeMM * 0.001f;
+
+    if (!shortRangeActive && altM < LIDAR_SHORT_RANGE_M && LidarStatus == 0) {
+        lidar.stopContinuous();
+        lidar.setDistanceMode(VL53L1X::Short);
+        lidar.setMeasurementTimingBudget(20000);   // 20 ms for short-range
+        lidar.startContinuous(20);
+        shortRangeActive = true;
+    } else if (shortRangeActive && altM > (LIDAR_SHORT_RANGE_M + 0.3f)) {
+        // Hysteresis: switch back to long-range with a 0.3 m buffer
+        lidar.stopContinuous();
+        lidar.setDistanceMode(VL53L1X::Long);
+        lidar.setMeasurementTimingBudget(LIDAR_TIMING_BUDGET);
+        lidar.startContinuous(LIDAR_TIMING_BUDGET / 1000);
+        shortRangeActive = false;
     }
 }

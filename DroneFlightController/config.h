@@ -18,8 +18,7 @@
 #define PIN_BATTERY_I    21   // Current sensor ADC
 #define PIN_LED_BATTERY  5    // Low-battery LED
 #define PIN_LED_STATUS   6    // Flight-mode status LED (new)
-#define PIN_SONAR_TRIG   22   // HC-SR04 trigger  (optional)
-#define PIN_SONAR_ECHO   23   // HC-SR04 echo     (optional)
+#define PIN_LIDAR_XSHUT  20   // VL53L1X XSHUT — pull LOW to reset, HIGH to run
 
 // GPS UART — use Serial2 (pins 8 RX, 7 TX on Teensy 4.0)
 #define GPS_SERIAL       Serial2
@@ -130,8 +129,15 @@
 #define GPS_HOME_SPEED_MPS   0.5f    // m/s — must be below this to save home
 #define GPS_HOME_STABLE_MS   3000    // ms — must be stable for this long
 
-// Sonar altitude ceiling (above this, barometer is used)
-#define SONAR_MAX_ALT        2.5f    // m
+// VL53L1X laser rangefinder — altitude blending thresholds
+// Below LIDAR_BLEND_FLOOR the fused altitude is 100% LiDAR; above
+// LIDAR_BLEND_CEIL it is 100% barometer; between them it blends linearly.
+#define LIDAR_BLEND_CEIL     3.5f    // m — above this LiDAR weight = 0
+#define LIDAR_BLEND_FLOOR    0.0f    // m — below this LiDAR weight = 1
+#define LIDAR_VALID_MIN_MM   40      // mm — below this treat as ground contact
+#define LIDAR_VALID_MAX_MM   3900    // mm — above this mark reading invalid
+#define LIDAR_TIMING_BUDGET  33000   // µs — timing budget for long-range mode (≤4 m)
+#define LIDAR_SHORT_RANGE_M  1.5f    // m — switch to short-range mode for landing
 
 // -----------------------------------------------------------------------------
 // Battery Monitoring

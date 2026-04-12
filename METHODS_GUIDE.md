@@ -11,7 +11,7 @@ Aeronautics quadcopter project.
 1. [System Overview](#1-system-overview)
 2. [Coordinate Frames](#2-coordinate-frames)
 3. [Additional Hardware](#3-additional-hardware)
-4. [Altitude Estimation — Complementary Filter](#4-altitude-estimation--complementary-filter)
+4. [Altitude Estimation — Complementary Filter + LiDAR Blend](#4-altitude-estimation--complementary-filter)
 5. [Altitude Hold — PID Controller](#5-altitude-hold--pid-controller)
 6. [GPS Coordinate Mathematics](#6-gps-coordinate-mathematics)
 7. [Magnetic Heading Estimation](#7-magnetic-heading-estimation)
@@ -125,13 +125,28 @@ The module outputs NMEA-0183 sentences. The two sentences used here are:
 | Range | ±8 Gauss |
 | Why needed? | The GPS course-over-ground only works while moving. A magnetometer provides heading while stationary, required for the world→body rotation during position hold. |
 
-### 3.4 HC-SR04 Ultrasonic Rangefinder (optional)
+### 3.4 VL53L1X Laser Rangefinder (Time-of-Flight)
 
 | Property | Value |
 |----------|-------|
-| Interface | 2 digital pins (Trig + Echo) |
-| Range | 2 cm – 400 cm |
-| Use | Final-descent altitude precision. Below 2 m the barometer noise (±10 cm) can cause oscillation; the sonar provides ±0.3 cm. |
+| Interface | I2C, address 0x29 (shared bus — no new pins required) |
+| Range | 40 mm – 4 000 mm (long-range mode); 40 mm – 1 300 mm (short-range mode) |
+| Accuracy | ±20 mm guaranteed; typically ±5 mm under indoor/outdoor diffuse lighting |
+| Beam angle | < 2° (versus 15–30° cone for ultrasonic) |
+| Update rate | 30–50 Hz (depending on timing budget) |
+| XSHUT pin | Optional GPIO (pin 20) to reset or power-cycle the device |
+
+**Why laser over ultrasonic (HC-SR04)?**
+
+| Property | HC-SR04 Ultrasonic | VL53L1X Laser ToF |
+|-----------|-------------------|-------------------|
+| Rotor wash immunity | Poor — turbulent air attenuates and scatters the 40 kHz sound wave | Excellent — infrared light is unaffected by airflow |
+| Beam angle | 15–30° wide cone — at 1 m the footprint is a 0.25–0.53 m circle | < 2° — footprint at 1 m is a 35 mm spot |
+| Blocking risk | `pulseIn()` blocks for up to ~30 ms per reading | Non-blocking: poll `dataReady()` flag; no I2C transaction until ready |
+| Interface overhead | Two dedicated digital pins | Joins existing I2C bus; zero extra pins |
+| Sunlight sensitivity | None | Reduced signal in direct overhead sunlight; mitigated by downward-facing mount under the frame |
+
+**LiDAR altitude blending** is described in §4.4 below.
 
 ---
 
@@ -192,7 +207,60 @@ For τ = 0.5 s (crossover at 0.32 Hz) and T = 0.004 s:
 A larger α trusts the accelerometer more (faster transient response, more
 noise). A smaller α trusts the barometer more (smoother, slower).
 
-### 4.4 World-Frame Vertical Acceleration
+### 4.4 LiDAR Altitude Blending
+
+The VL53L1X provides a direct range measurement to the ground (millimetres).
+Because it measures the actual distance to a surface rather than inferring
+altitude from pressure, it is more accurate than the barometer at close range
+— but it saturates at ~4 m (long-range mode) and is unavailable above that.
+
+**Three-source fusion strategy**
+
+The fusion preserves the complementary filter as the base estimate and then
+blends in the LiDAR reading using a **linear weight** that is a function of
+the current altitude:
+
+```
+lidar_weight = clamp( (LIDAR_BLEND_CEIL − lidar_alt) / LIDAR_BLEND_CEIL, 0, 1 )
+
+AltitudeEstimate = lidar_weight × lidar_alt + (1 − lidar_weight) × baro_fused
+```
+
+Where `LIDAR_BLEND_CEIL = 3.5 m`.  Effect by altitude:
+
+| Altitude | LiDAR weight | Source |
+|----------|-------------|--------|
+| ≥ 3.5 m  | 0 %  | 100% baro+accel |
+| 2.0 m    | 43 % | mixed |
+| 0.5 m    | 86 % | mostly LiDAR |
+| 0.0 m    | 100 %| 100% LiDAR |
+
+**Why not replace the complementary filter entirely with LiDAR?**
+
+The LiDAR only reads up to 4 m; above that the drone has no direct range
+measurement. The complementary filter provides altitude estimates at all
+heights. The LiDAR blend augments the base estimate near the ground where
+precision matters most (landing, very-low hover).
+
+**LiDAR validity check**
+
+A reading is marked invalid and ignored when:
+
+- `range_status ≠ 0` — sensor-reported error (signal failure, wraparound, etc.)
+- `range_mm < 40` — too close; below the sensor's minimum range
+- `range_mm > 3900` — at or beyond the reliable measurement ceiling
+
+**Dynamic range-mode switching**
+
+The VL53L1X hardware offers two modes:
+- **Long-range (≤ 4 m)**: 33 ms timing budget, ~±5 mm typical noise
+- **Short-range (≤ 1.3 m)**: 20 ms timing budget, ~±1 mm typical noise
+
+The driver switches to short-range mode when `AltitudeEstimate < 1.5 m`
+(with 0.3 m hysteresis), giving near-millimetre precision on the final
+landing approach.
+
+### 4.5 World-Frame Vertical Acceleration
 
 The MPU-6050 accelerometer measures acceleration in the body frame. When the
 drone is level, the Z-axis reads +1 g downward (NED: positive down).
@@ -214,15 +282,29 @@ a_z_world ≈ (AccZ · cos(pitch) · cos(roll) − 1) · 9.81   [m/s²]
 The `−1` removes the 1 g gravitational component. The result is the net
 upward acceleration of the airframe.
 
-### 4.5 Implementation
+### 4.6 Implementation
 
 ```cpp
-// Called every 4 ms
-void altitude_complementary_filter(float baro_alt, float accelZ_world) {
+// Called every 4 ms — baro + accel complementary filter with LiDAR blend
+void altitude_complementary_filter(float baro_alt, float accelZ_world,
+                                    uint16_t lidar_mm, uint8_t lidar_status) {
     const float alpha = 0.9921f;
     const float dt    = 0.004f;
-    AltitudeEstimate = alpha * (AltitudeEstimate + accelZ_world * dt)
+
+    // Step 1: complementary filter
+    float baro_fused = alpha * (AltitudeEstimate + accelZ_world * dt)
                      + (1.0f - alpha) * baro_alt;
+
+    // Step 2: blend in LiDAR if valid
+    bool valid = (lidar_status == 0) && (lidar_mm >= 40) && (lidar_mm <= 3900);
+    if (valid) {
+        float lidar_alt    = lidar_mm * 0.001f;
+        float lidar_weight = constrain(1.0f - lidar_alt / 3.5f, 0.0f, 1.0f);
+        AltitudeEstimate   = lidar_weight * lidar_alt
+                           + (1.0f - lidar_weight) * baro_fused;
+    } else {
+        AltitudeEstimate = baro_fused;
+    }
 }
 ```
 
