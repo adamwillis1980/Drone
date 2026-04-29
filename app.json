@@ -1,0 +1,16 @@
+{
+  "expo": {
+    "name": "WorkoutTrack",
+    "slug": "workout-tracker",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "ios": {
+      "supportsTablet": false,
+      "bundleIdentifier": "com.workouttrack.app"
+    },
+    "android": {
+      "package": "com.workouttrack.app"
+    }
+  }
+}
